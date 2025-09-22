@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ESP32 多裝置溫溼度儀表板 (mqttgo.io)</title>
+  <!-- MQTT over WebSocket (WSS) -->
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <!-- Gauges -->
+  <script src="https://cdn.jsdelivr.net/npm/canvas-gauges/gauge.min.js"></script>
+  <style>
+    body{font-family:ui-sans-serif,system-ui,'Noto Sans TC',Arial,sans-serif;margin:24px}
+    .row{display:flex;gap:24px;flex-wrap:wrap;align-items:flex-start}
+    .card{padding:16px;border:1px solid #e5e7eb;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.06)}
+    .btns{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+    button{padding:10px 14px;border:1px solid #d1d5db;background:#fff;border-radius:8px;cursor:pointer}
+    button.active{background:#111827;color:#fff;border-color:#111827}
+    .status{margin:8px 0 0;color:#6b7280;font-size:14px}
+    .badge{display:inline-block;padding:2px 8px;border-radius:999px;background:#e5e7eb;font-size:12px;margin-left:6px}
+    .badge.on{background:#10b981;color:#fff}.badge.off{background:#ef4444;color:#fff}
+    .toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+    select, input[type=text]{padding:8px 10px;border:1px solid #d1d5db;border-radius:8px}
+  </style>
+</head>
+<body>
+  <h1>ESP32 多裝置溫溼度儀表板（mqttgo.io）</h1>
+  <div class="toolbar">
+    <label><strong>裝置</strong>：</label>
+    <select id="deviceSelect"></select>
+    <input id="newDevice" type="text" placeholder="新增裝置 ID，例如 esp32-dht11-001" size="28" />
+    <button id="addBtn">加入</button>
+    <button id="removeBtn">刪除當前裝置</button>
+  </div>
+
+  <div class="status">
+    MQTT：<span id="conn">連線中...</span>
+    <span id="relayBadge" class="badge off">Relay OFF</span>
+    <span id="spBadge" class="badge">SP: -- %</span>
+    <span id="devBadge" class="badge">Device: --</span>
+    <span id="tsBadge" class="badge">Updated: --</span>
+  </div>
+
+  <div class="row" style="margin-top:16px">
+    <div class="card"><canvas id="gTemp" width="260" height="260"></canvas></div>
+    <div class="card"><canvas id="gHum"  width="260" height="260"></canvas></div>
+    <div class="card">
+      <div><strong>濕度門檻</strong>（≥門檻即啟動繼電器）</div>
+      <div class="btns" id="spBtns"></div>
+      <div class="status" id="msg"></div>
+    </div>
+  </div>
+
+  <script>
+    // ===== mqttgo.io 的 WSS 端點（GitHub Pages 是 HTTPS，必須用 WSS） =====
+    const MQTT_WSS_URL = "wss://broker.mqttgo.io:8084/mqtt"; // 若連不上可試 "wss://broker.mqttgo.io:8084/"
+
+    // ===== Gauges =====
+    const tempGauge = new RadialGauge({
+      renderTo:"gTemp", width:260, height:260, minValue:-10, maxValue:60,
+      title:"Temperature (°C)", majorTicks:["-10","0","10","20","30","40","50","60"],
+      minorTicks:2, units:"°C", value:0, borders:false, needleType:"arrow", needleWidth:3
+    }).draw();
+    const humGauge = new RadialGauge({
+      renderTo:"gHum", width:260, height:260, minValue:0, maxValue:100,
+      title:"Humidity (%)", majorTicks:["0","10","20","30","40","50","60","70","80","90","100"],
+      minorTicks:2, units:"%", value:0, borders:false, needleType:"arrow", needleWidth:3
+    }).draw();
+
+    // ===== UI 元件 =====
+    const deviceSelect = document.getElementById("deviceSelect");
+    const newDeviceInput = document.getElementById("newDevice");
+    const addBtn = document.getElementById("addBtn");
+    const removeBtn = document.getElementById("removeBtn");
+    const spBtns = document.getElementById("spBtns");
+    const msgEl = document.getElementById("msg");
+    const connEl = document.getElementById("conn");
+    const relayBadge = document.getElementById("relayBadge");
+    const spBadge = document.getElementById("spBadge");
+    const devBadge = document.getElementById("devBadge");
+    const tsBadge = document.getElementById("tsBadge");
+
+    const choices = [40,50,60,70,80];
+    let currentSP = null;
+    let currentDevice = null;
+    let subscribedTopics = [];
+
+    function renderButtons(){
+      spBtns.innerHTML="";
+      choices.forEach(v=>{
+        const b=document.createElement("button");
+        b.textContent = v + " %";
+        if (currentSP===v) b.classList.add("active");
+        b.onclick = ()=> sendSetpoint(v);
+        spBtns.appendChild(b);
+      });
+    }
+    function markButtons(sp){
+      currentSP = sp;
+      [...spBtns.querySelectorAll("button")].forEach(btn=>{
+        btn.classList.toggle("active", btn.textContent.startsWith(String(sp)));
+      });
+      spBadge.textContent = "SP: " + sp + " %";
+    }
+    renderButtons();
+
+    // ===== 儲存/載入 裝置清單（localStorage） =====
+    function loadDevices(){
+      try{
+        const j = JSON.parse(localStorage.getItem("devices")||"[]");
+        if (Array.isArray(j) && j.length) return j;
+      }catch(_){}
+      return ["esp32-dht11-001"]; // 預設一個
+    }
+    function saveDevices(list){
+      localStorage.setItem("devices", JSON.stringify(list));
+    }
+    function refreshDeviceSelect(list, pick){
+      deviceSelect.innerHTML = "";
+      list.forEach(id=>{
+        const opt = document.createElement("option");
+        opt.value = id; opt.textContent = id;
+        if (id === pick) opt.selected = true;
+        deviceSelect.appendChild(opt);
+      });
+    }
+
+    let devices = loadDevices();
+    refreshDeviceSelect(devices, devices[0]);
+    currentDevice = devices[0];
+    devBadge.textContent = "Device: " + currentDevice;
+
+    addBtn.onclick = ()=>{
+      const id = (newDeviceInput.value || "").trim();
+      if (!id) return;
+      if (!devices.includes(id)){
+        devices.push(id); saveDevices(devices);
+        refreshDeviceSelect(devices, id);
+        switchDevice(id);
+      }else{
+        refreshDeviceSelect(devices, id);
+        switchDevice(id);
+      }
+      newDeviceInput.value="";
+    };
+    removeBtn.onclick = ()=>{
+      if (!currentDevice) return;
+      const idx = devices.indexOf(currentDevice);
+      if (idx >= 0){
+        devices.splice(idx,1); saveDevices(devices);
+        if (devices.length === 0){
+          devices = ["esp32-dht11-001"]; saveDevices(devices);
+        }
+        const next = devices[0];
+        refreshDeviceSelect(devices, next);
+        switchDevice(next);
+      }
+    };
+    deviceSelect.onchange = ()=> switchDevice(deviceSelect.value);
+
+    // ===== MQTT 連線 =====
+    const client = mqtt.connect(MQTT_WSS_URL, {
+      keepalive: 30,
+      reconnectPeriod: 2000,
+      clean: true
+    });
+
+    client.on("connect", ()=>{
+      connEl.textContent = "已連線";
+      // 初始訂閱目前裝置
+      resubscribeCurrent();
+    });
+    client.on("reconnect", ()=> connEl.textContent = "重連中..." );
+    client.on("close", ()=> connEl.textContent = "已中斷" );
+    client.on("error", (e)=> { connEl.textContent = "錯誤"; console.error(e); });
+
+    client.on("message", (topic, payload)=>{
+      try{
+        const now = new Date();
+        tsBadge.textContent = "Updated: " + now.toLocaleTimeString();
+        if (topic.endsWith("/tele")){
+          const js = JSON.parse(payload.toString());
+          if (typeof js.t === "number") tempGauge.value = js.t;
+          if (typeof js.h === "number") humGauge.value  = js.h;
+          if (js.relay === 1){
+            relayBadge.textContent = "Relay ON";
+            relayBadge.classList.add("on"); relayBadge.classList.remove("off");
+          }else{
+            relayBadge.textContent = "Relay OFF";
+            relayBadge.classList.add("off"); relayBadge.classList.remove("on");
+          }
+          if (typeof js.sp === "number") markButtons(js.sp);
+        } else if (topic.endsWith("/stat/setpoint")){
+          const sp = parseInt(payload.toString(),10);
+          if ([40,50,60,70,80].includes(sp)) markButtons(sp);
+        }
+      }catch(err){ console.error("message err", err); }
+    });
+
+    function topicsForDevice(id){
+      const base = `lab/${id}/dht11`;
+      return {
+        tele: `${base}/tele`,
+        stat_sp: `${base}/stat/setpoint`,
+        cmd_sp:  `${base}/cmd/setpoint`
+      };
+    }
+
+    function unsubscribeAll(){
+      if (!subscribedTopics.length) return;
+      subscribedTopics.forEach(tp=> {
+        try{ client.unsubscribe(tp); }catch(_){}
+      });
+      subscribedTopics = [];
+    }
+
+    function resubscribeCurrent(){
+      if (!client.connected || !currentDevice) return;
+      const t = topicsForDevice(currentDevice);
+      unsubscribeAll();
+      client.subscribe([t.tele, t.stat_sp], { qos:1 }, (err)=>{
+        if (err) console.error("subscribe err:", err);
+        else subscribedTopics = [t.tele, t.stat_sp];
+      });
+      devBadge.textContent = "Device: " + currentDevice;
+      // 清空 UI 狀態等待新資料
+      tempGauge.value = 0;
+      humGauge.value = 0;
+      relayBadge.textContent = "Relay OFF";
+      relayBadge.classList.add("off"); relayBadge.classList.remove("on");
+      spBadge.textContent = "SP: -- %";
+      tsBadge.textContent = "Updated: --";
+      currentSP = null; renderButtons();
+    }
+
+    function switchDevice(id){
+      if (id === currentDevice) return;
+      currentDevice = id;
+      resubscribeCurrent();
+    }
+
+    function sendSetpoint(v){
+      if (!currentDevice) return;
+      const t = topicsForDevice(currentDevice);
+      client.publish(t.cmd_sp, String(v), { qos:1, retain:false });
+      msgEl.textContent = "已送出門檻：" + v + " %（到裝置 " + currentDevice + "）";
+      setTimeout(()=> msgEl.textContent = "", 1500);
+    }
+  </script>
+</body>
+</html>
